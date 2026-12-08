@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  网络安全配置：
+  - 全局禁止明文 HTTP 流量（教务系统与统一身份认证均强制 HTTPS）
+  - 仅信任系统根证书，不信任用户安装的 CA 证书，防止中间人截获登录凭据
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

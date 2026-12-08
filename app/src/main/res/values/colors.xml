@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="surface">#F8F9FA</color>
+    <!-- 小组件白字阴影：桌面壁纸可能是浅色，阴影必须更实才可读（原 #80000000 太淡） -->
+    <color name="widget_text_shadow">#B3000000</color>
+</resources>

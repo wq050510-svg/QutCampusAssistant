@@ -1,0 +1,32 @@
+name: Bug 反馈 (Bug Report)
+description: 反馈登录失败、课表/成绩解析异常、日历同步或桌面小组件显示问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: 问题所在模块
+      options:
+        - 教务登录 / 统一身份认证
+        - 课表视图（周视图 / 日视图）
+        - 桌面小组件
+        - 系统日历同步
+        - 成绩单 / 学业画像 / 考试安排
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 清晰描述现象与复现步骤（请务必打码或删除学号、密码、Cookie 等个人隐私信息）。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本 & 手机型号 / 系统
+      placeholder: 例如：v1.3.2 / Android 15 / OnePlus
+    validations:
+      required: true

@@ -1,0 +1,12 @@
+name: 功能建议 (Feature Request)
+description: 为青理校园助手提出新功能、交互改进或校园作息适配建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 功能描述与使用场景
+      description: 描述你希望新增或优化的功能，以及使用场景。
+    validations:
+      required: true
