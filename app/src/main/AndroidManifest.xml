@@ -55,6 +55,12 @@
                 android:resource="@xml/schedule_widget_info" />
         </receiver>
 
+        <!-- Android 8~11 (API 26~30) 桌面小组件课程列表适配器服务 -->
+        <service
+            android:name=".widget.ScheduleWidgetService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
     </application>
 
 </manifest>

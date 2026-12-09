@@ -1,53 +1,56 @@
 package cn.edu.qut.campus.domain
 
+import cn.edu.qut.campus.data.model.CampusPeriod
+import cn.edu.qut.campus.data.model.Course
+import cn.edu.qut.campus.data.model.cleanClassroom
+
 /**
- * 桌面小组件高度预算与课程槽位分配算法（纯 Kotlin）。
- *
- * 高度常量与 res/layout/widget_schedule_layout.xml 严格一一对应：
- * - root paddingTop(6) + paddingBottom(6) = 12dp
- * - layout_widget_header = 34dp
- * - layout_courses_state paddingTop = 2dp
- * - 每行课程 /「还有 N 门课」= 32dp，行间距 = 3dp
+ * 桌面小组件高度预算、槽位计算与课程文案格式化（纯 Kotlin，无 Android 依赖）。
  */
 object WidgetLayoutCalculator {
 
     const val ROOT_VERTICAL_PADDING_DP = 12
-    const val HEADER_HEIGHT_DP = 34
-    const val COURSE_AREA_TOP_PADDING_DP = 2
-    const val COURSE_ROW_HEIGHT_DP = 32
-    const val COURSE_ROW_GAP_DP = 3
+    const val HEADER_HEIGHT_DP = 36
+    const val COURSE_AREA_TOP_PADDING_DP = 4
+    const val COURSE_ROW_HEIGHT_DP = 40
+    const val COURSE_ROW_GAP_DP = 4
 
     const val FIXED_TOP_DP = ROOT_VERTICAL_PADDING_DP + HEADER_HEIGHT_DP + COURSE_AREA_TOP_PADDING_DP
-    const val HEIGHT_SAFETY_MARGIN_DP = 30
+    const val HEIGHT_SAFETY_MARGIN_DP = 8
     const val ROWS_1_MIN_HEIGHT_DP = 80
     const val FALLBACK_HEIGHT_DP = 120
     const val MAX_ROW_SLOTS = 3
+
+    const val DEFAULT_ACCENT_COLOR_ARGB: Int = 0xCCFFFFFF.toInt()
 
     fun contentHeightDp(rows: Int): Int =
         FIXED_TOP_DP + rows * COURSE_ROW_HEIGHT_DP + (rows - 1).coerceAtLeast(0) * COURSE_ROW_GAP_DP
 
     fun roundUpTo5(value: Int): Int = (value + 4) / 5 * 5
 
-    val ROWS_2_MIN_HEIGHT_DP: Int = roundUpTo5(contentHeightDp(2) + HEIGHT_SAFETY_MARGIN_DP) // 145dp
-    val ROWS_3_MIN_HEIGHT_DP: Int = roundUpTo5(contentHeightDp(3) + HEIGHT_SAFETY_MARGIN_DP) // 180dp
+    val ROWS_2_MIN_HEIGHT_DP: Int = roundUpTo5(contentHeightDp(2) + HEIGHT_SAFETY_MARGIN_DP)
+    val ROWS_3_MIN_HEIGHT_DP: Int = roundUpTo5(contentHeightDp(3) + HEIGHT_SAFETY_MARGIN_DP)
 
     /**
-     * 计算小组件当前可用高度（单位：dp）。
+     * 计算小组件当前方向下的可用高度（单位：dp）。
      *
-     * 严格区分 dp 与 px，绝不将 AppWidgetProviderInfo.minHeight（单位 px）与 options（单位 dp）直接比较：
-     * 1. 优先使用 OPTION_APPWIDGET_MIN_HEIGHT（dp，> 0 时直接采用）
-     * 2. 若 MIN_HEIGHT <= 0，退回 OPTION_APPWIDGET_MAX_HEIGHT（dp，> 0 时采用）
-     * 3. 仅当 options 两者均 <= 0 时，才把 declaredMinHeightPx / density 换算成 dp 兜底
-     * 4. 全部不可用时回退 FALLBACK_HEIGHT_DP (120dp)
+     * 按 Android AppWidgetManager 规范：
+     * - 竖屏（默认）使用 OPTION_APPWIDGET_MAX_HEIGHT（竖屏高度），缺失时回退 MIN_HEIGHT；
+     * - 横屏使用 OPTION_APPWIDGET_MIN_HEIGHT（横屏高度），缺失时回退 MAX_HEIGHT；
+     * - 仅当 options 两者均 <= 0 时，才把 declaredMinHeightPx / density 换算成 dp 兜底，
+     *   绝不将 px 与 dp 混用比较。
      */
     fun resolveAvailableHeightDp(
         minHeightDp: Int,
         maxHeightDp: Int,
         declaredMinHeightPx: Int,
-        density: Float
+        density: Float,
+        isLandscape: Boolean = false
     ): Int {
-        if (minHeightDp > 0) return minHeightDp
-        if (maxHeightDp > 0) return maxHeightDp
+        val primary = if (isLandscape) minHeightDp else maxHeightDp
+        val secondary = if (isLandscape) maxHeightDp else minHeightDp
+        if (primary > 0) return primary
+        if (secondary > 0) return secondary
         if (declaredMinHeightPx > 0 && density > 0f) {
             val converted = (declaredMinHeightPx / density).toInt()
             if (converted > 0) return converted
@@ -69,14 +72,6 @@ object WidgetLayoutCalculator {
         val moreCount: Int
     )
 
-    /**
-     * 计算课程行与「还有 N 门课」提示的槽位分配：
-     * - 无课 → (0, 0)
-     * - 课程数 <= 可展示行数 → 全部展示，不浪费最后一行显示提示（使第 3 行真正可达）
-     * - 课程数 > 可展示行数且行数 >= 2 → 留出最后一行显示「还有 N 门课」
-     * - 仅 1 行可用且多门课 → 展示第 1 门课（不隐藏唯一一门课去换提示）
-     * - 极限压扁（0 行可用）→ 仅展示「还有 N 门课」
-     */
     fun computeSlotPlan(
         totalCourses: Int,
         visibleRows: Int,
@@ -92,6 +87,51 @@ object WidgetLayoutCalculator {
                 val slots = rowCount - 1
                 WidgetSlotPlan(displayedCourses = slots, moreCount = totalCourses - slots)
             }
+        }
+    }
+
+    /** 单门课程在桌面小组件上的完整展示数据 */
+    data class WidgetCourseItem(
+        val stableId: Long,
+        val startTime: String,
+        val endTime: String,
+        val title: String,
+        val metaLine: String,
+        val accentColorArgb: Int
+    )
+
+    /** 格式化课程节次，如「第3-4节」或「第3节」 */
+    fun formatPeriodRange(startPeriod: Int, endPeriod: Int): String =
+        if (endPeriod > startPeriod) "第${startPeriod}-${endPeriod}节" else "第${startPeriod}节"
+
+    /** 将单门课程转为桌面小组件完整展示项（起止时间 + 课名 + 节次/教室/教师 + 课程色条） */
+    fun formatCourseItem(course: Course, campus: String): WidgetCourseItem {
+        val (startTime, endTime) = CampusPeriod.getTimeRange(course.startPeriod, course.endPeriod, campus)
+        val periodLabel = formatPeriodRange(course.startPeriod, course.endPeriod)
+        val classroom = cleanClassroom(course.classroom)
+        val teacher = course.teacher.trim()
+        val metaLine = listOf(periodLabel, classroom, teacher)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+        val stableId = (course.id.hashCode().toLong() shl 16) xor
+            ((course.dayOfWeek shl 8) or course.startPeriod).toLong()
+        return WidgetCourseItem(
+            stableId = stableId,
+            startTime = startTime,
+            endTime = endTime,
+            title = course.name.trim(),
+            metaLine = metaLine,
+            accentColorArgb = parseHexColorArgb(course.colorHex)
+        )
+    }
+
+    /** 纯 Kotlin 解析 #RRGGBB / #AARRGGBB，非法值安全回退默认半透明白色 */
+    fun parseHexColorArgb(raw: String, fallback: Int = DEFAULT_ACCENT_COLOR_ARGB): Int {
+        val hex = raw.trim().removePrefix("#")
+        return when (hex.length) {
+            6 -> hex.toLongOrNull(16)?.let { (0xFF000000L or it).toInt() } ?: fallback
+            8 -> hex.toLongOrNull(16)?.toInt() ?: fallback
+            else -> fallback
         }
     }
 }

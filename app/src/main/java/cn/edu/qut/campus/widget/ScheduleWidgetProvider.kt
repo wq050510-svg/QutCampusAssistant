@@ -6,15 +6,15 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
+import androidx.annotation.RequiresApi
 import cn.edu.qut.campus.QutApplication
 import cn.edu.qut.campus.R
-import cn.edu.qut.campus.data.model.CampusPeriod
-import cn.edu.qut.campus.data.model.Course
-import cn.edu.qut.campus.data.model.cleanClassroom
 import cn.edu.qut.campus.data.model.dayNameOf
 import cn.edu.qut.campus.domain.TermCalendar
 import cn.edu.qut.campus.domain.WidgetLayoutCalculator
@@ -27,6 +27,16 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
 class ScheduleWidgetProvider : AppWidgetProvider() {
+
+    internal data class WidgetDayState(
+        val dayOffset: Int,
+        val targetDate: LocalDate,
+        val rawWeekNumber: Int,
+        val dayOfWeek: Int,
+        val termLabel: String,
+        val courseItems: List<WidgetLayoutCalculator.WidgetCourseItem>,
+        val loadFailed: Boolean = false
+    )
 
     companion object {
         private const val TAG = "ScheduleWidget"
@@ -51,15 +61,9 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         private const val REQ_NEXT_DAY = 2
         private const val REQ_REFRESH = 3
         private const val REQ_OPEN_APP = 4
+        private const val REQ_OPEN_APP_TEMPLATE = 5
 
         private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/M/d")
-
-        /** 布局里预置的 3 行课程（RemoteViews 不能动态添加 View，按槽位计划显隐） */
-        private val COURSE_ROWS = arrayOf(
-            CourseRowIds(R.id.layout_course1, R.id.tv_course1_time, R.id.tv_course1_title, R.id.tv_course1_desc),
-            CourseRowIds(R.id.layout_course2, R.id.tv_course2_time, R.id.tv_course2_title, R.id.tv_course2_desc),
-            CourseRowIds(R.id.layout_course3, R.id.tv_course3_time, R.id.tv_course3_title, R.id.tv_course3_desc)
-        )
 
         private fun offsetName(context: Context, offset: Int): String =
             context.getString(OFFSET_NAME_RES[offset] ?: R.string.widget_offset_today)
@@ -72,14 +76,76 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             }
             appContext.sendBroadcast(refreshIntent)
         }
-    }
 
-    private data class CourseRowIds(
-        val container: Int,
-        val time: Int,
-        val title: Int,
-        val desc: Int
-    )
+        /** 读取指定小组件实例目标日期与当日全部课程（Provider 与 API 26~30 Service 共用） */
+        internal suspend fun loadWidgetDayState(
+            app: QutApplication,
+            appWidgetId: Int,
+            today: LocalDate = LocalDate.now()
+        ): WidgetDayState {
+            val prefs = app.preferences
+            val dayOffset = prefs.getWidgetDayOffset(appWidgetId, today)
+                .coerceIn(MIN_DAY_OFFSET, MAX_DAY_OFFSET)
+            val campus = prefs.campus
+            val targetDate = today.plusDays(dayOffset.toLong())
+            val termStartDate = TermCalendar.parseTermStart(prefs.termStartDate)
+            val rawWeekNumber = TermCalendar.rawWeekNumber(termStartDate, targetDate)
+            val dayOfWeek = targetDate.dayOfWeek.value // 1 (周一) 至 7 (周日)
+
+            if (rawWeekNumber <= 0) {
+                return WidgetDayState(
+                    dayOffset = dayOffset,
+                    targetDate = targetDate,
+                    rawWeekNumber = rawWeekNumber,
+                    dayOfWeek = dayOfWeek,
+                    termLabel = prefs.termLabel,
+                    courseItems = emptyList()
+                )
+            }
+
+            return try {
+                val courseItems = app.database.courseDao().getCoursesForDay(dayOfWeek)
+                    .map { it.toModel() }
+                    .filter { it.isActiveInWeek(rawWeekNumber) && !it.isPractice }
+                    .sortedBy { it.startPeriod }
+                    .map { WidgetLayoutCalculator.formatCourseItem(it, campus) }
+                WidgetDayState(
+                    dayOffset = dayOffset,
+                    targetDate = targetDate,
+                    rawWeekNumber = rawWeekNumber,
+                    dayOfWeek = dayOfWeek,
+                    termLabel = prefs.termLabel,
+                    courseItems = courseItems
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Error fetching courses for widget", e)
+                WidgetDayState(
+                    dayOffset = dayOffset,
+                    targetDate = targetDate,
+                    rawWeekNumber = rawWeekNumber,
+                    dayOfWeek = dayOfWeek,
+                    termLabel = prefs.termLabel,
+                    courseItems = emptyList(),
+                    loadFailed = true
+                )
+            }
+        }
+
+        /** 构造单门课程卡片 RemoteViews（API 31+ 内联集合与 API 26~30 Factory 共用） */
+        internal fun buildCourseItemViews(
+            packageName: String,
+            item: WidgetLayoutCalculator.WidgetCourseItem
+        ): RemoteViews = RemoteViews(packageName, R.layout.widget_course_item).apply {
+            setTextViewText(R.id.tv_item_start_time, item.startTime)
+            setTextViewText(R.id.tv_item_end_time, item.endTime)
+            setTextViewText(R.id.tv_item_title, item.title)
+            setTextViewText(R.id.tv_item_meta, item.metaLine)
+            setInt(R.id.iv_item_accent, "setColorFilter", item.accentColorArgb)
+            setOnClickFillInIntent(R.id.layout_widget_course_item, Intent())
+        }
+    }
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         if (appWidgetIds.isEmpty()) return
@@ -208,142 +274,109 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         appWidgetId: Int
     ) {
         val views = RemoteViews(context.packageName, R.layout.widget_schedule_layout)
-        val prefs = app.preferences
+        val state = loadWidgetDayState(app, appWidgetId)
+        val dateString = state.targetDate.format(DATE_FORMATTER)
 
-        val today = LocalDate.now()
-        // 按实例读取偏移，并自动检测跨零点（即使 Android 8+ 屏蔽静态 DATE_CHANGED 也能正确归零）
-        val dayOffset = prefs.getWidgetDayOffset(appWidgetId, today).coerceIn(MIN_DAY_OFFSET, MAX_DAY_OFFSET)
-        val campus = prefs.campus
-
-        val targetDate = today.plusDays(dayOffset.toLong())
-        val dateString = targetDate.format(DATE_FORMATTER)
-
-        val termStartDate = TermCalendar.parseTermStart(prefs.termStartDate)
-        val rawWeekNumber = TermCalendar.rawWeekNumber(termStartDate, targetDate)
-        val dayOfWeekInt = targetDate.dayOfWeek.value // 1 (周一) 至 7 (周日)
-
-        val weekSegment = if (rawWeekNumber <= 0) {
+        val weekSegment = if (state.rawWeekNumber <= 0) {
             context.getString(R.string.widget_vacation_label)
         } else {
-            context.getString(R.string.widget_week_n, rawWeekNumber)
+            context.getString(R.string.widget_week_n, state.rawWeekNumber)
         }
-        val subtitle = "${prefs.termLabel} | $weekSegment ${dayNameOf(dayOfWeekInt)}"
-
-        val availableHeightDp = resolveAvailableHeightDp(context, appWidgetManager, appWidgetId)
-        val visibleRows = WidgetLayoutCalculator.visibleRowsFor(availableHeightDp)
+        val baseSubtitle = "${state.termLabel} | $weekSegment ${dayNameOf(state.dayOfWeek)}"
+        val subtitle = if (state.courseItems.isNotEmpty()) {
+            "$baseSubtitle · ${context.getString(R.string.widget_course_count, state.courseItems.size)}"
+        } else {
+            baseSubtitle
+        }
 
         views.setTextViewText(R.id.tv_widget_date, dateString)
         views.setTextViewText(R.id.tv_widget_sub, subtitle)
-        applyDayButtons(context, views, appWidgetId, dayOffset)
+        applyDayButtons(context, views, appWidgetId, state.dayOffset)
 
-        var loadFailed = false
-
-        if (rawWeekNumber <= 0) {
-            // 开学前假期：展示清晰的假期空状态，绝不伪装成第 1 周有课
-            views.setViewVisibility(R.id.layout_empty_state, View.VISIBLE)
-            views.setViewVisibility(R.id.layout_courses_state, View.GONE)
-            views.setTextViewText(R.id.tv_empty_text, context.getString(R.string.widget_vacation_empty))
-        } else {
-            try {
-                val targetCourses = app.database.courseDao().getCoursesForDay(dayOfWeekInt)
-                    .map { it.toModel() }
-                    .filter { it.isActiveInWeek(rawWeekNumber) && !it.isPractice }
-                    .sortedBy { it.startPeriod }
-
-                if (targetCourses.isEmpty()) {
-                    views.setViewVisibility(R.id.layout_empty_state, View.VISIBLE)
-                    views.setViewVisibility(R.id.layout_courses_state, View.GONE)
-                    views.setTextViewText(R.id.tv_empty_text, emptyTextOf(context, dayOffset))
-                } else {
-                    views.setViewVisibility(R.id.layout_empty_state, View.GONE)
-                    views.setViewVisibility(R.id.layout_courses_state, View.VISIBLE)
-                    bindCourseRows(context, views, targetCourses, visibleRows, campus)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Error fetching courses for widget", e)
-                loadFailed = true
+        val needsLegacyDataNotify: Boolean
+        when {
+            state.rawWeekNumber <= 0 -> {
                 views.setViewVisibility(R.id.layout_empty_state, View.VISIBLE)
-                views.setViewVisibility(R.id.layout_courses_state, View.GONE)
+                views.setViewVisibility(R.id.lv_widget_courses, View.GONE)
+                views.setTextViewText(R.id.tv_empty_text, context.getString(R.string.widget_vacation_empty))
+                needsLegacyDataNotify = false
+            }
+            state.loadFailed -> {
+                views.setViewVisibility(R.id.layout_empty_state, View.VISIBLE)
+                views.setViewVisibility(R.id.lv_widget_courses, View.GONE)
                 views.setTextViewText(R.id.tv_empty_text, context.getString(R.string.widget_load_failed))
+                needsLegacyDataNotify = false
+            }
+            state.courseItems.isEmpty() -> {
+                views.setViewVisibility(R.id.layout_empty_state, View.VISIBLE)
+                views.setViewVisibility(R.id.lv_widget_courses, View.GONE)
+                views.setTextViewText(R.id.tv_empty_text, emptyTextOf(context, state.dayOffset))
+                needsLegacyDataNotify = false
+            }
+            else -> {
+                views.setViewVisibility(R.id.layout_empty_state, View.GONE)
+                views.setViewVisibility(R.id.lv_widget_courses, View.VISIBLE)
+                views.setPendingIntentTemplate(R.id.lv_widget_courses, openAppTemplatePending(context))
+                needsLegacyDataNotify = bindCourseList(context, views, appWidgetId, state.courseItems)
             }
         }
 
         views.setOnClickPendingIntent(R.id.widget_root, openAppPending(context))
-
         views.setOnClickPendingIntent(
             R.id.tv_empty_text,
-            if (loadFailed) {
+            if (state.loadFailed) {
                 broadcastPending(context, ACTION_REFRESH, appWidgetId, REQ_REFRESH)
             } else {
                 openAppPending(context)
             }
         )
 
+        Log.d(
+            TAG,
+            "updateAppWidget id=$appWidgetId date=$dateString week=${state.rawWeekNumber} courses=${state.courseItems.size}"
+        )
         appWidgetManager.updateAppWidget(appWidgetId, views)
+        if (needsLegacyDataNotify) {
+            @Suppress("DEPRECATION")
+            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.lv_widget_courses)
+        }
     }
 
-    private fun bindCourseRows(
+    private fun bindCourseList(
         context: Context,
         views: RemoteViews,
-        courses: List<Course>,
-        visibleRows: Int,
-        campus: String
-    ) {
-        val plan = WidgetLayoutCalculator.computeSlotPlan(
-            totalCourses = courses.size,
-            visibleRows = visibleRows,
-            maxRowSlots = COURSE_ROWS.size
-        )
-
-        for (index in COURSE_ROWS.indices) {
-            val row = COURSE_ROWS[index]
-            val course = courses.getOrNull(index)
-            if (index < plan.displayedCourses && course != null) {
-                views.setViewVisibility(row.container, View.VISIBLE)
-                val (startTime, _) = CampusPeriod.getTimeRange(course.startPeriod, course.endPeriod, campus)
-                views.setTextViewText(row.time, startTime)
-                views.setTextViewText(row.title, course.name)
-                val desc = listOf(cleanClassroom(course.classroom), course.teacher)
-                    .filter { it.isNotBlank() }
-                    .joinToString(" | ")
-                views.setTextViewText(row.desc, desc)
-            } else {
-                views.setViewVisibility(row.container, View.GONE)
-            }
-        }
-
-        if (plan.moreCount > 0) {
-            views.setViewVisibility(R.id.tv_course_more, View.VISIBLE)
-            views.setTextViewText(
-                R.id.tv_course_more,
-                context.getString(R.string.widget_more_courses, plan.moreCount)
-            )
+        appWidgetId: Int,
+        items: List<WidgetLayoutCalculator.WidgetCourseItem>
+    ): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bindInlineCollection(context, views, items)
+            false
         } else {
-            views.setViewVisibility(R.id.tv_course_more, View.GONE)
+            val serviceIntent = Intent(context, ScheduleWidgetService::class.java).apply {
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                // 每个 widgetId 独立 URI，避免不同实例复用同一套 RemoteViewsFactory
+                data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+            }
+            @Suppress("DEPRECATION")
+            views.setRemoteAdapter(R.id.lv_widget_courses, serviceIntent)
+            true
         }
     }
 
-    private fun resolveAvailableHeightDp(
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun bindInlineCollection(
         context: Context,
-        appWidgetManager: AppWidgetManager,
-        appWidgetId: Int
-    ): Int = runCatching {
-        val options = appWidgetManager.getAppWidgetOptions(appWidgetId)
-        val minHeightDp = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0) ?: 0
-        val maxHeightDp = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0) ?: 0
-        val declaredMinHeightPx = runCatching {
-            appWidgetManager.getAppWidgetInfo(appWidgetId)?.minHeight
-        }.getOrNull() ?: 0
-        val density = context.resources.displayMetrics.density
-        WidgetLayoutCalculator.resolveAvailableHeightDp(
-            minHeightDp = minHeightDp,
-            maxHeightDp = maxHeightDp,
-            declaredMinHeightPx = declaredMinHeightPx,
-            density = density
-        )
-    }.getOrDefault(WidgetLayoutCalculator.FALLBACK_HEIGHT_DP)
+        views: RemoteViews,
+        items: List<WidgetLayoutCalculator.WidgetCourseItem>
+    ) {
+        val builder = RemoteViews.RemoteCollectionItems.Builder()
+            .setHasStableIds(true)
+            .setViewTypeCount(1)
+        for (item in items) {
+            builder.addItem(item.stableId, buildCourseItemViews(context.packageName, item))
+        }
+        views.setRemoteAdapter(R.id.lv_widget_courses, builder.build())
+    }
 
     private fun applyDayButtons(
         context: Context,
@@ -397,6 +430,21 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             REQ_OPEN_APP,
             appIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun openAppTemplatePending(context: Context): PendingIntent {
+        val appIntent = Intent(context, MainActivity::class.java)
+        val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE
+        } else {
+            0
+        }
+        return PendingIntent.getActivity(
+            context,
+            REQ_OPEN_APP_TEMPLATE,
+            appIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag
         )
     }
 }

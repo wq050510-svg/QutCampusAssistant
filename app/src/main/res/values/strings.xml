@@ -209,6 +209,7 @@
     <string name="widget_button_prev_to">← %1$s</string>
     <string name="widget_button_next_to">%1$s →</string>
     <string name="widget_week_n">第%1$d周</string>
+    <string name="widget_course_count">%1$d门课</string>
     <string name="widget_vacation_label">假期中</string>
     <string name="widget_vacation_empty">假期中，尚未开学</string>
 
